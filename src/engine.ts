@@ -11,7 +11,7 @@ export class Engine {
     state.base=Object.assign(Object.create(null),state.base);
     state.conflicts=Object.assign(Object.create(null),state.conflicts);
   }
-  async run(limit:number,includes:(path:string)=>boolean=()=>true):Promise<boolean> {
+  async run(limit:number,includes:(path:string)=>boolean=()=>true,syncDeletions=false):Promise<boolean> {
     if(this.running||this.stopped) return false;
     if(!Number.isFinite(limit)||limit<=0)throw new Error('容量上限の設定が不正です。');
     this.running=true;
@@ -20,21 +20,60 @@ export class Engine {
       this.localPaths=[];this.remotePaths=[];this.uploaded=0;this.downloaded=0;
       const moves=new Moves(this.local,this.drive,this.state,this.save);
       await moves.resume(limit);
-      let locals=await this.local.list();const remotes=await this.drive.list();
+      let locals=await this.local.list();
+      let remotes=await this.drive.list();
+      const localMoves=new Set<string>();
+      for(const [from,to] of Object.entries(this.state.localMoves??{})){
+        const baseline=this.state.base[from];
+        if(!baseline)continue;
+        localMoves.add(from);localMoves.add(to);
+        if(!includes(from)||!includes(to))continue;
+        const file=remotes.find(remote=>remote.id===baseline.remoteId);
+        const target=locals.find(local=>local.path===to);
+        if(!file||!target||target.size>=limit||file.size>=limit||locals.some(local=>local.path===from)
+          ||Object.hasOwn(this.state.base,to)||remotes.some(remote=>remote.path===to&&remote.id!==file.id))continue;
+        if(file.path!==to){
+          if(file.path!==from||!await this.drive.relocate?.(file,to))continue;
+          remotes=await this.drive.list();
+          if(!remotes.some(remote=>remote.id===file.id&&remote.path===to))continue;
+        }
+        this.state.base[to]=baseline;
+        delete this.state.base[from];delete this.state.conflicts[from];
+        delete this.state.localMoves![from];
+        localMoves.delete(from);localMoves.delete(to);
+        await this.save();
+      }
       this.localPaths=locals.map(x=>x.path);this.remotePaths=remotes.map(x=>x.path);
       validatePaths(locals.map(x=>x.path)); validatePaths(remotes.map(x=>x.path));
       validatePaths([...new Set([...locals.map(x=>x.path),...remotes.map(x=>x.path)])]);
-      const blocked=await moves.scan(remotes,limit,includes);
+      const blocked=await moves.scan(remotes,limit,path=>includes(path)&&!localMoves.has(path));
       locals=await this.local.list();validatePaths([...new Set([...locals.map(x=>x.path),...remotes.map(x=>x.path)])]);
       const lm=new Map(locals.map(x=>[x.path,x])), rm=new Map(remotes.map(x=>[x.path,x]));
       for(const path of new Set([...lm.keys(),...rm.keys(),...Object.keys(this.state.base)])) {
         if(this.stopped) return false;
         if(!includes(path)){this.excluded.push(path);continue;}
-        if(blocked.has(path)){this.held.push(path+'（移動の確認・選択待ち）');continue;}
+        if(blocked.has(path)||localMoves.has(path)){this.held.push(path+'（移動の確認・選択待ち）');continue;}
         const l=lm.get(path), r=rm.get(path), b=this.state.base[path];
         if((l&&l.size>=limit)||(r&&r.size>=limit)) {this.excluded.push(path);continue;}
         // A missing tracked side is a deletion/move, never a request to recreate or delete.
-        if(b&&(!l||!r)) {this.held.push(path+'（片側で削除・移動）');continue;}
+        if(b&&(!l||!r)) {
+          const confirmed=this.state.localDeletes?.[path];
+          const canSend=!l&&r&&confirmed?.remoteId===b.remoteId&&confirmed.version===b.version
+            &&r.id===b.remoteId&&r.version===b.version;
+          let trashed=false;
+          if(syncDeletions&&l&&!r&&await this.drive.isTrashed?.(b.remoteId)){
+            trashed=await this.local.trash?.(path,b.hash)??false;
+          }else if(syncDeletions&&canSend&&!await this.local.read(path)){
+            trashed=await this.drive.trash?.(r)??false;
+          }
+          if(trashed){
+            delete this.state.base[path];delete this.state.conflicts[path];
+            if(this.state.localDeletes)delete this.state.localDeletes[path];
+            this.record(path,'ゴミ箱へ移動');await this.save();
+          }else this.held.push(path+'（片側で削除・移動）');
+          continue;
+        }
+        if(this.state.localDeletes)delete this.state.localDeletes[path];
         const data=l?await this.local.read(path):undefined;
         if(l&&!data) {this.held.push(path);continue;}
         if(data&&data.byteLength>=limit) {this.excluded.push(path);continue;}

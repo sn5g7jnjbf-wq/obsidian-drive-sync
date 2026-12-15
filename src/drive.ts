@@ -64,6 +64,31 @@ export class Drive implements DrivePort {
       }
     };await walk(this.root,'');return result;
   }
+  async relocate(file:Remote,to:string){
+    if(!safePath(to)||!file.parentId)return false;
+    const parent=await this.parent(to);
+    const name=to.split('/').pop()!;
+    const key=name.normalize('NFC').toLowerCase();
+    if((await this.children(parent)).some(item=>item.id!==file.id&&item.name.normalize('NFC').toLowerCase()===key))return false;
+    const latest=await this.fresh(file);
+    if(!latest.etag||latest.version!==file.version)return false;
+    const query=new URLSearchParams();
+    if(parent!==file.parentId){query.set('addParents',parent);query.set('removeParents',file.parentId);}
+    await this.request({url:API+'/'+encodeURIComponent(file.id)+'?'+query,method:'PATCH',
+      contentType:'application/json',headers:{'If-Match':latest.etag},body:JSON.stringify({name})},false);
+    return true;
+  }
+  async isTrashed(id:string){
+    try{return (await this.request({url:API+'/'+encodeURIComponent(id)+'?fields=trashed'})).json.trashed===true;}
+    catch(error){if(error instanceof HttpError&&error.status===404)return false;throw error;}
+  }
+  async trash(file:Remote){
+    const latest=await this.fresh(file);
+    if(!latest.etag||latest.version!==file.version)return false;
+    await this.request({url:API+'/'+encodeURIComponent(file.id),method:'PATCH',contentType:'application/json',
+      headers:{'If-Match':latest.etag},body:JSON.stringify({trashed:true})},false);
+    return true;
+  }
   async fresh(file:Remote):Promise<Remote> {
     const r=await this.request({url:API+'/'+encodeURIComponent(file.id)+'?fields='+fields});
     if(r.json.trashed) throw new Error('Driveファイルが削除されました。');

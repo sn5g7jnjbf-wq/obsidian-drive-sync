@@ -15,6 +15,25 @@ export default class DriveSync extends Plugin {
     if(!this.settings.secretId) this.settings.secretId='ai-drive-'+random().slice(0,24);
     if(!this.app.secretStorage) {new Notice('Drive SyncにはObsidian 1.11.4以上が必要です。');return;}
     this.auth=new Auth(this.app,()=>this.settings);await this.persist();
+    if(this.app.vault)this.registerEvent(this.app.vault.on('delete',file=>{
+      if(this.busy||!this.settings.syncDeletions||this.state.root!==this.settings.root)return;
+      const baseline=Object.hasOwn(this.state.base,file.path)?this.state.base[file.path]:undefined;
+      if(!baseline)return;
+      this.state.localDeletes={...this.state.localDeletes,[file.path]:{...baseline}};
+      void this.persist().catch(()=>new Notice('削除の同期情報を保存できませんでした。'));
+    }));
+    if(this.app.vault)this.registerEvent(this.app.vault.on('rename',(file,oldPath)=>{
+      if(this.busy||this.state.root!==this.settings.root)return;
+      const pending={...this.state.localMoves};
+      for(const path of Object.keys(this.state.base)){
+        const before=Object.hasOwn(pending,path)?pending[path]:path;
+        if(before!==oldPath&&!before.startsWith(oldPath+'/'))continue;
+        const target=file.path+before.slice(oldPath.length);
+        if(target===path)delete pending[path];else Object.defineProperty(pending,path,{value:target,enumerable:true,configurable:true,writable:true});
+      }
+      this.state.localMoves=pending;
+      void this.persist().catch(()=>new Notice('移動の同期情報を保存できませんでした。'));
+    }));
     this.addSettingTab(new SyncSettings(this.app,this));
     this.addCommand({id:'sync',name:'今すぐ同期',callback:()=>void this.sync()});
     this.addRibbonIcon('refresh-cw','Google Driveと同期',()=>void this.sync());
@@ -46,7 +65,7 @@ export default class DriveSync extends Plugin {
       if(this.state.root!==this.settings.root) {this.state=emptyState(this.settings.root);await this.persist();}
       this.state.duplicates=[];
       this.engine=new Engine(new Local(this.app),new Drive(this.auth,this.settings.root),this.state,()=>this.persist());
-      const done=await this.engine.run(this.settings.maxMB*1024*1024,syncFilter(this.settings));
+      const done=await this.engine.run(this.settings.maxMB*1024*1024,syncFilter(this.settings),this.settings.syncDeletions);
       this.status=done?`同期完了（Drive検出 ${this.engine.remotePaths.length}、取得 ${this.engine.downloaded}、送信 ${this.engine.uploaded}、除外 ${this.engine.excluded.length}、保留 ${this.engine.held.length}、競合 ${Object.keys(this.state.conflicts).length}）`:'同期を停止しました';
       if(done&&this.auth.scope===FILE_SCOPE)this.status+=' ⚠ 制限付き権限：Windowsで新規作成したファイルは取得できません。Windowsの認証ツールで推奨権限を選び、接続設定を取り込み直してください。';
       const count=Object.keys(this.state.moves??{}).length;if(count)this.status+=` 移動先の選択待ち ${count}件（設定画面で選択）`;
@@ -101,6 +120,13 @@ class SyncSettings extends PluginSettingTab {
     const number=(name:string,key:'minutes'|'delay'|'maxMB',min:number,max:number,integer:boolean)=>new Setting(c).setName(name).addText(t=>t.setValue(String(s[key])).setDisabled(p.busy).onChange(async v=>{const n=Number(v);if(!p.busy&&v.trim()&&Number.isFinite(n)&&n>=min&&n<=max&&(!integer||Number.isInteger(n))){s[key]=n;await p.persist();p.schedule();}}));
     number('同期間隔（分）','minutes',1,10080,true);
     toggle('起動時に同期','startup');number('起動後の待機時間（秒）','delay',0,3600,true);
+    new Setting(c).setName('削除を同期').setDesc('同期済みファイルの削除を相手側のゴミ箱に反映します。端末側はObsidian起動中に検出した削除が対象です。')
+      .addToggle(toggle=>toggle.setValue(s.syncDeletions??false).setDisabled(p.busy).onChange(async value=>{
+        if(p.busy)return;
+        s.syncDeletions=value;
+        if(!value)p.state.localDeletes={};
+        await p.persist();
+      }));
     new Setting(c).setName('Markdownだけ同期').setDesc('画像・PDFなどの添付ファイルを除外します。')
       .addToggle(toggle=>toggle.setValue(s.markdownOnly??false).setDisabled(p.busy).onChange(async value=>{
         if(p.busy)return;s.markdownOnly=value;await p.persist();

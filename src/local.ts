@@ -13,6 +13,12 @@ export class Local implements LocalPort {
     for(const part of parts) {p=p?p+'/'+part:part;if(!this.app.vault.getAbstractFileByPath(p)) await this.app.vault.createFolder(p);}
   }
   async create(path:string,data:ArrayBuffer) {await this.parents(path);await this.app.vault.createBinary(path,data);}
+  async trash(path:string,expectedHash:string){
+    const file=this.app.vault.getAbstractFileByPath(path);
+    if(!(file instanceof TFile)||await hash(await this.app.vault.readBinary(file))!==expectedHash||file.path!==path)return false;
+    await this.app.vault.trash(file,false);
+    return true;
+  }
   async move(from:string,to:string,expectedHash:string,updateLinks=false) {
     await this.parents(to);
     const f=this.app.vault.getAbstractFileByPath(from);

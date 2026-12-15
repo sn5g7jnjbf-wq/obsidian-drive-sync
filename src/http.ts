@@ -15,7 +15,18 @@ export async function http(req:RequestUrlParam,retry=true):Promise<RequestUrlRes
       if(ms>30000) throw new Error('APIの待機時間が長いため中断しました。後で再同期してください。');
       await wait(ms);continue;
     }
-    if(r.status>=400) throw new HttpError(r.status);
+    if(r.status>=400){
+      if(req.url==='https://oauth2.googleapis.com/token'&&[400,401].includes(r.status)){
+        let code:unknown;
+        try{code=r.json.error;}catch{/* Provider response is not JSON. */}
+        if(code==='invalid_grant')throw Error('Googleの接続が失効しました。Google Cloudの公開ステータスを確認してから、接続設定を取り込み直してください。');
+        if(code==='invalid_client'||code==='unauthorized_client')throw Error('GoogleがOAuthクライアントを拒否しました。Windowsの認証ツールでデスクトップ用クライアントの設定を確認してください。');
+        throw Error('Google認証の更新に失敗しました（HTTP '+r.status+'）。');
+      }
+      if(new URL(req.url).hostname==='www.googleapis.com'&&r.status===400)
+        throw Error('Google Driveが同期リクエストを拒否しました（HTTP 400）。接続解除の前に同期先と直前の操作を確認してください。');
+      throw new HttpError(r.status);
+    }
     return r;
   }
 }

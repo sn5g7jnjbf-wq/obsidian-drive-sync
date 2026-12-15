@@ -1,4 +1,5 @@
 export interface Settings {
+  syncDeletions?:boolean;
   markdownOnly?:boolean; excludedPaths?:string;
   root: string; auto: boolean; minutes: number; startup: boolean;
   delay: number; maxMB: number; backupConfirmed: boolean; secretId: string;
@@ -13,6 +14,7 @@ export function loadSettings(value:unknown):Settings {
   }
   if(typeof v.root==='string'&&v.root.length<=256)s.root=v.root.trim();
   if(typeof v.secretId==='string'&&/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(v.secretId))s.secretId=v.secretId;
+  s.syncDeletions=v.syncDeletions===true;
   s.markdownOnly=v.markdownOnly===true;
   if(typeof v.excludedPaths==='string')s.excludedPaths=v.excludedPaths;
   return s;
@@ -26,6 +28,8 @@ export interface Conflict {path: string; copy: string; localHash: string; versio
 export interface State {
   root: string; base: Record<string,Base>; journal?: Journal;
   conflicts: Record<string,Conflict>; history: {path:string; action:string; at:number}[]; last?:number;
+  localMoves?:Record<string,string>;
+  localDeletes?:Record<string,Base>;
   moves?:Record<string,MoveConflict>;
   duplicates?:DuplicateGroup[];
   resolution?:{from:string;to:string;remoteId:string;version:string;remoteHash:string;resultHash:string;choice:Choice;actions:{from:string;to:string;hash:string}[]};
@@ -36,6 +40,7 @@ export interface LocalPort {
   list(): Promise<{path:string;size:number}[]>;
   read(path:string): Promise<ArrayBuffer | undefined>;
   create(path:string,data:ArrayBuffer): Promise<void>;
+  trash?(path:string,expectedHash:string):Promise<boolean>;
   move(from:string,to:string,expectedHash:string,updateLinks?:boolean):Promise<boolean>;
   replace(path:string,data:ArrayBuffer,expectedHash:string): Promise<boolean>;
   archive(path:string,data:ArrayBuffer,category:'history'|'conflicts'): Promise<string>;
@@ -43,6 +48,9 @@ export interface LocalPort {
 export interface DrivePort {
   list(): Promise<Remote[]>;
   read(file:Remote): Promise<ArrayBuffer>;
+  relocate?(file:Remote,to:string):Promise<boolean>;
+  isTrashed?(id:string):Promise<boolean>;
+  trash?(file:Remote):Promise<boolean>;
   fresh(file:Remote): Promise<Remote>;
   generateId(): Promise<string>;
   put(path:string,data:ArrayBuffer,id:string,existing?:Remote): Promise<Remote>;

@@ -58,7 +58,21 @@ async function http(req, retry = true) {
       await wait(ms);
       continue;
     }
-    if (r.status >= 400) throw new HttpError(r.status);
+    if (r.status >= 400) {
+      if (req.url === "https://oauth2.googleapis.com/token" && [400, 401].includes(r.status)) {
+        let code;
+        try {
+          code = r.json.error;
+        } catch {
+        }
+        if (code === "invalid_grant") throw Error("Google\u306E\u63A5\u7D9A\u304C\u5931\u52B9\u3057\u307E\u3057\u305F\u3002Google Cloud\u306E\u516C\u958B\u30B9\u30C6\u30FC\u30BF\u30B9\u3092\u78BA\u8A8D\u3057\u3066\u304B\u3089\u3001\u63A5\u7D9A\u8A2D\u5B9A\u3092\u53D6\u308A\u8FBC\u307F\u76F4\u3057\u3066\u304F\u3060\u3055\u3044\u3002");
+        if (code === "invalid_client" || code === "unauthorized_client") throw Error("Google\u304COAuth\u30AF\u30E9\u30A4\u30A2\u30F3\u30C8\u3092\u62D2\u5426\u3057\u307E\u3057\u305F\u3002Windows\u306E\u8A8D\u8A3C\u30C4\u30FC\u30EB\u3067\u30C7\u30B9\u30AF\u30C8\u30C3\u30D7\u7528\u30AF\u30E9\u30A4\u30A2\u30F3\u30C8\u306E\u8A2D\u5B9A\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002");
+        throw Error("Google\u8A8D\u8A3C\u306E\u66F4\u65B0\u306B\u5931\u6557\u3057\u307E\u3057\u305F\uFF08HTTP " + r.status + "\uFF09\u3002");
+      }
+      if (new URL(req.url).hostname === "www.googleapis.com" && r.status === 400)
+        throw Error("Google Drive\u304C\u540C\u671F\u30EA\u30AF\u30A8\u30B9\u30C8\u3092\u62D2\u5426\u3057\u307E\u3057\u305F\uFF08HTTP 400\uFF09\u3002\u63A5\u7D9A\u89E3\u9664\u306E\u524D\u306B\u540C\u671F\u5148\u3068\u76F4\u524D\u306E\u64CD\u4F5C\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002");
+      throw new HttpError(r.status);
+    }
     return r;
   }
 }
@@ -196,6 +210,7 @@ function loadSettings(value) {
   }
   if (typeof v.root === "string" && v.root.length <= 256) s.root = v.root.trim();
   if (typeof v.secretId === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(v.secretId)) s.secretId = v.secretId;
+  s.syncDeletions = v.syncDeletions === true;
   s.markdownOnly = v.markdownOnly === true;
   if (typeof v.excludedPaths === "string") s.excludedPaths = v.excludedPaths;
   return s;
@@ -339,6 +354,48 @@ var Drive = class {
     };
     await walk(this.root, "");
     return result;
+  }
+  async relocate(file, to) {
+    if (!safePath(to) || !file.parentId) return false;
+    const parent = await this.parent(to);
+    const name = to.split("/").pop();
+    const key2 = name.normalize("NFC").toLowerCase();
+    if ((await this.children(parent)).some((item) => item.id !== file.id && item.name.normalize("NFC").toLowerCase() === key2)) return false;
+    const latest = await this.fresh(file);
+    if (!latest.etag || latest.version !== file.version) return false;
+    const query = new URLSearchParams();
+    if (parent !== file.parentId) {
+      query.set("addParents", parent);
+      query.set("removeParents", file.parentId);
+    }
+    await this.request({
+      url: API + "/" + encodeURIComponent(file.id) + "?" + query,
+      method: "PATCH",
+      contentType: "application/json",
+      headers: { "If-Match": latest.etag },
+      body: JSON.stringify({ name })
+    }, false);
+    return true;
+  }
+  async isTrashed(id) {
+    try {
+      return (await this.request({ url: API + "/" + encodeURIComponent(id) + "?fields=trashed" })).json.trashed === true;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return false;
+      throw error;
+    }
+  }
+  async trash(file) {
+    const latest = await this.fresh(file);
+    if (!latest.etag || latest.version !== file.version) return false;
+    await this.request({
+      url: API + "/" + encodeURIComponent(file.id),
+      method: "PATCH",
+      contentType: "application/json",
+      headers: { "If-Match": latest.etag },
+      body: JSON.stringify({ trashed: true })
+    }, false);
+    return true;
   }
   async fresh(file) {
     const r = await this.request({ url: API + "/" + encodeURIComponent(file.id) + "?fields=" + fields });
@@ -581,7 +638,7 @@ var Engine = class {
   remotePaths = [];
   uploaded = 0;
   downloaded = 0;
-  async run(limit, includes = () => true) {
+  async run(limit, includes = () => true, syncDeletions = false) {
     if (this.running || this.stopped) return false;
     if (!Number.isFinite(limit) || limit <= 0) throw new Error("\u5BB9\u91CF\u4E0A\u9650\u306E\u8A2D\u5B9A\u304C\u4E0D\u6B63\u3067\u3059\u3002");
     this.running = true;
@@ -595,13 +652,36 @@ var Engine = class {
       const moves = new Moves(this.local, this.drive, this.state, this.save);
       await moves.resume(limit);
       let locals = await this.local.list();
-      const remotes = await this.drive.list();
+      let remotes = await this.drive.list();
+      const localMoves = /* @__PURE__ */ new Set();
+      for (const [from, to] of Object.entries(this.state.localMoves ?? {})) {
+        const baseline = this.state.base[from];
+        if (!baseline) continue;
+        localMoves.add(from);
+        localMoves.add(to);
+        if (!includes(from) || !includes(to)) continue;
+        const file = remotes.find((remote) => remote.id === baseline.remoteId);
+        const target = locals.find((local) => local.path === to);
+        if (!file || !target || target.size >= limit || file.size >= limit || locals.some((local) => local.path === from) || Object.hasOwn(this.state.base, to) || remotes.some((remote) => remote.path === to && remote.id !== file.id)) continue;
+        if (file.path !== to) {
+          if (file.path !== from || !await this.drive.relocate?.(file, to)) continue;
+          remotes = await this.drive.list();
+          if (!remotes.some((remote) => remote.id === file.id && remote.path === to)) continue;
+        }
+        this.state.base[to] = baseline;
+        delete this.state.base[from];
+        delete this.state.conflicts[from];
+        delete this.state.localMoves[from];
+        localMoves.delete(from);
+        localMoves.delete(to);
+        await this.save();
+      }
       this.localPaths = locals.map((x) => x.path);
       this.remotePaths = remotes.map((x) => x.path);
       validatePaths(locals.map((x) => x.path));
       validatePaths(remotes.map((x) => x.path));
       validatePaths([.../* @__PURE__ */ new Set([...locals.map((x) => x.path), ...remotes.map((x) => x.path)])]);
-      const blocked = await moves.scan(remotes, limit, includes);
+      const blocked = await moves.scan(remotes, limit, (path) => includes(path) && !localMoves.has(path));
       locals = await this.local.list();
       validatePaths([.../* @__PURE__ */ new Set([...locals.map((x) => x.path), ...remotes.map((x) => x.path)])]);
       const lm = new Map(locals.map((x) => [x.path, x])), rm = new Map(remotes.map((x) => [x.path, x]));
@@ -611,7 +691,7 @@ var Engine = class {
           this.excluded.push(path);
           continue;
         }
-        if (blocked.has(path)) {
+        if (blocked.has(path) || localMoves.has(path)) {
           this.held.push(path + "\uFF08\u79FB\u52D5\u306E\u78BA\u8A8D\u30FB\u9078\u629E\u5F85\u3061\uFF09");
           continue;
         }
@@ -621,9 +701,24 @@ var Engine = class {
           continue;
         }
         if (b && (!l || !r)) {
-          this.held.push(path + "\uFF08\u7247\u5074\u3067\u524A\u9664\u30FB\u79FB\u52D5\uFF09");
+          const confirmed = this.state.localDeletes?.[path];
+          const canSend = !l && r && confirmed?.remoteId === b.remoteId && confirmed.version === b.version && r.id === b.remoteId && r.version === b.version;
+          let trashed = false;
+          if (syncDeletions && l && !r && await this.drive.isTrashed?.(b.remoteId)) {
+            trashed = await this.local.trash?.(path, b.hash) ?? false;
+          } else if (syncDeletions && canSend && !await this.local.read(path)) {
+            trashed = await this.drive.trash?.(r) ?? false;
+          }
+          if (trashed) {
+            delete this.state.base[path];
+            delete this.state.conflicts[path];
+            if (this.state.localDeletes) delete this.state.localDeletes[path];
+            this.record(path, "\u30B4\u30DF\u7BB1\u3078\u79FB\u52D5");
+            await this.save();
+          } else this.held.push(path + "\uFF08\u7247\u5074\u3067\u524A\u9664\u30FB\u79FB\u52D5\uFF09");
           continue;
         }
+        if (this.state.localDeletes) delete this.state.localDeletes[path];
         const data = l ? await this.local.read(path) : void 0;
         if (l && !data) {
           this.held.push(path);
@@ -757,6 +852,12 @@ var Local = class {
     await this.parents(path);
     await this.app.vault.createBinary(path, data);
   }
+  async trash(path, expectedHash) {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof import_obsidian2.TFile) || await hash(await this.app.vault.readBinary(file)) !== expectedHash || file.path !== path) return false;
+    await this.app.vault.trash(file, false);
+    return true;
+  }
   async move(from, to, expectedHash, updateLinks = false) {
     await this.parents(to);
     const f = this.app.vault.getAbstractFileByPath(from);
@@ -838,6 +939,26 @@ var DriveSync = class extends import_obsidian3.Plugin {
     }
     this.auth = new Auth(this.app, () => this.settings);
     await this.persist();
+    if (this.app.vault) this.registerEvent(this.app.vault.on("delete", (file) => {
+      if (this.busy || !this.settings.syncDeletions || this.state.root !== this.settings.root) return;
+      const baseline = Object.hasOwn(this.state.base, file.path) ? this.state.base[file.path] : void 0;
+      if (!baseline) return;
+      this.state.localDeletes = { ...this.state.localDeletes, [file.path]: { ...baseline } };
+      void this.persist().catch(() => new import_obsidian3.Notice("\u524A\u9664\u306E\u540C\u671F\u60C5\u5831\u3092\u4FDD\u5B58\u3067\u304D\u307E\u305B\u3093\u3067\u3057\u305F\u3002"));
+    }));
+    if (this.app.vault) this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      if (this.busy || this.state.root !== this.settings.root) return;
+      const pending = { ...this.state.localMoves };
+      for (const path of Object.keys(this.state.base)) {
+        const before = Object.hasOwn(pending, path) ? pending[path] : path;
+        if (before !== oldPath && !before.startsWith(oldPath + "/")) continue;
+        const target = file.path + before.slice(oldPath.length);
+        if (target === path) delete pending[path];
+        else Object.defineProperty(pending, path, { value: target, enumerable: true, configurable: true, writable: true });
+      }
+      this.state.localMoves = pending;
+      void this.persist().catch(() => new import_obsidian3.Notice("\u79FB\u52D5\u306E\u540C\u671F\u60C5\u5831\u3092\u4FDD\u5B58\u3067\u304D\u307E\u305B\u3093\u3067\u3057\u305F\u3002"));
+    }));
     this.addSettingTab(new SyncSettings(this.app, this));
     this.addCommand({ id: "sync", name: "\u4ECA\u3059\u3050\u540C\u671F", callback: () => void this.sync() });
     this.addRibbonIcon("refresh-cw", "Google Drive\u3068\u540C\u671F", () => void this.sync());
@@ -900,7 +1021,7 @@ var DriveSync = class extends import_obsidian3.Plugin {
       }
       this.state.duplicates = [];
       this.engine = new Engine(new Local(this.app), new Drive(this.auth, this.settings.root), this.state, () => this.persist());
-      const done = await this.engine.run(this.settings.maxMB * 1024 * 1024, syncFilter(this.settings));
+      const done = await this.engine.run(this.settings.maxMB * 1024 * 1024, syncFilter(this.settings), this.settings.syncDeletions);
       this.status = done ? `\u540C\u671F\u5B8C\u4E86\uFF08Drive\u691C\u51FA ${this.engine.remotePaths.length}\u3001\u53D6\u5F97 ${this.engine.downloaded}\u3001\u9001\u4FE1 ${this.engine.uploaded}\u3001\u9664\u5916 ${this.engine.excluded.length}\u3001\u4FDD\u7559 ${this.engine.held.length}\u3001\u7AF6\u5408 ${Object.keys(this.state.conflicts).length}\uFF09` : "\u540C\u671F\u3092\u505C\u6B62\u3057\u307E\u3057\u305F";
       if (done && this.auth.scope === FILE_SCOPE) this.status += " \u26A0 \u5236\u9650\u4ED8\u304D\u6A29\u9650\uFF1AWindows\u3067\u65B0\u898F\u4F5C\u6210\u3057\u305F\u30D5\u30A1\u30A4\u30EB\u306F\u53D6\u5F97\u3067\u304D\u307E\u305B\u3093\u3002Windows\u306E\u8A8D\u8A3C\u30C4\u30FC\u30EB\u3067\u63A8\u5968\u6A29\u9650\u3092\u9078\u3073\u3001\u63A5\u7D9A\u8A2D\u5B9A\u3092\u53D6\u308A\u8FBC\u307F\u76F4\u3057\u3066\u304F\u3060\u3055\u3044\u3002";
       const count = Object.keys(this.state.moves ?? {}).length;
@@ -1038,6 +1159,12 @@ var SyncSettings = class extends import_obsidian3.PluginSettingTab {
     number("\u540C\u671F\u9593\u9694\uFF08\u5206\uFF09", "minutes", 1, 10080, true);
     toggle("\u8D77\u52D5\u6642\u306B\u540C\u671F", "startup");
     number("\u8D77\u52D5\u5F8C\u306E\u5F85\u6A5F\u6642\u9593\uFF08\u79D2\uFF09", "delay", 0, 3600, true);
+    new import_obsidian3.Setting(c).setName("\u524A\u9664\u3092\u540C\u671F").setDesc("\u540C\u671F\u6E08\u307F\u30D5\u30A1\u30A4\u30EB\u306E\u524A\u9664\u3092\u76F8\u624B\u5074\u306E\u30B4\u30DF\u7BB1\u306B\u53CD\u6620\u3057\u307E\u3059\u3002\u7AEF\u672B\u5074\u306FObsidian\u8D77\u52D5\u4E2D\u306B\u691C\u51FA\u3057\u305F\u524A\u9664\u304C\u5BFE\u8C61\u3067\u3059\u3002").addToggle((toggle2) => toggle2.setValue(s.syncDeletions ?? false).setDisabled(p.busy).onChange(async (value) => {
+      if (p.busy) return;
+      s.syncDeletions = value;
+      if (!value) p.state.localDeletes = {};
+      await p.persist();
+    }));
     new import_obsidian3.Setting(c).setName("Markdown\u3060\u3051\u540C\u671F").setDesc("\u753B\u50CF\u30FBPDF\u306A\u3069\u306E\u6DFB\u4ED8\u30D5\u30A1\u30A4\u30EB\u3092\u9664\u5916\u3057\u307E\u3059\u3002").addToggle((toggle2) => toggle2.setValue(s.markdownOnly ?? false).setDisabled(p.busy).onChange(async (value) => {
       if (p.busy) return;
       s.markdownOnly = value;

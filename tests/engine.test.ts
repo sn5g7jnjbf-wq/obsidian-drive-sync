@@ -143,3 +143,35 @@ test('a renamed tracked ID and a different ID replacing its old name are both re
  const x=await baseline();remoteMove(x,'a.md','a (Drive copy).md');x.drive.add('a.md','different','another-id');await x.e.run(100);
  assert.equal(text(x.local.files.get('a.md')!),'different');assert.equal(text(x.local.files.get('a (Drive copy).md')!),'v1');assert.equal(x.drive.puts,0);
 });
+test('recorded local rename relocates the same Drive ID',async()=>{
+ const x=await baseline();const id=x.state.base['a.md'].remoteId;
+ x.local.files.set('sub/b.md',x.local.files.get('a.md')!);x.local.files.delete('a.md');
+ x.state.localMoves={'a.md':'sub/b.md'};
+ Object.assign(x.drive,{relocate:async(file:Remote,to:string)=>{remoteMove(x,file.path,to);return true;}});
+ await x.e.run(100);
+ assert.equal(x.state.base['sub/b.md'].remoteId,id);
+ assert.equal(x.drive.puts,0);assert.ok(!x.drive.files.has('a.md'));
+});
+test('local move to occupied Drive path keeps both untouched',async()=>{
+ const x=await baseline();x.local.files.delete('a.md');x.local.files.set('b.md',bytes('v1'));
+ x.drive.add('b.md','other');x.state.localMoves={'a.md':'b.md'};
+ await x.e.run(100);
+ assert.equal(text(x.drive.files.get('b.md')!.data),'other');
+ assert.ok(x.drive.files.has('a.md'));assert.equal(x.drive.puts,0);
+});
+test('only confirmed deletions with matching survivors propagate when enabled',async()=>{
+ const x=await baseline();x.local.files.delete('a.md');
+ let calls=0;Object.assign(x.drive,{trash:async()=>{calls++;return true;}});
+ await x.e.run(100,()=>true,true);assert.equal(calls,0);
+ x.state.localDeletes={'a.md':{...x.state.base['a.md']}};
+ await x.e.run(100);assert.equal(calls,0);
+ await x.e.run(100,()=>true,true);assert.equal(calls,1);
+});
+test('remote trash keeps locally edited files',async()=>{
+ const x=await baseline();x.drive.files.delete('a.md');x.local.files.set('a.md',bytes('local edit'));
+ Object.assign(x.drive,{isTrashed:async()=>true});
+ Object.assign(x.local,{trash:async(path:string,expected:string)=>await hash(x.local.files.get(path)!)===expected&&x.local.files.delete(path)});
+ await x.e.run(100,()=>true,true);assert.ok(x.local.files.has('a.md'));
+ x.local.files.set('a.md',bytes('v1'));
+ await x.e.run(100,()=>true,true);assert.ok(!x.local.files.has('a.md'));
+});
